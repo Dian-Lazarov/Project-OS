@@ -42,6 +42,7 @@ enum PolicyType {
 PolicyType current_policy = PO_FIFO;
 int32_t current_quantum = 100; // Квант време по подразбиране (в брой инструкции)
 int32_t last_rr_slot = 0;      // Показалец за кръговото обслужване (последно изпълняван слот)
+int32_t cur_quantum_used = 0;  // Изпълнени инструкции от текущия квант
 
 string PolicyStr() {
 	switch (current_policy) {
@@ -1048,16 +1049,23 @@ public:
 		return true;
 	}
 
+	// Проверка дали има поне един готов процес
+	static bool HasReady() {
+		for (int i = 1; i <= MAX_PROCS; ++i) {
+			if (Procs[i].used && Procs[i].state == PS_READY) return true;
+		}
+		return false;
+	}
+
 	// Помощна функция: намира следващия готов процес според стратегията
 	static int PickNext() {
 		// За RR: кръгово сканиране след последния изпълняван слот
 		if (current_policy == PO_RR) {
 			for (int i = 1; i <= MAX_PROCS; ++i) {
 				int idx = (last_rr_slot + i) % MAX_PROCS;
-				if (idx == 0) idx = MAX_PROCS; // Поддържаме индекси от 1 до 32
+				if (idx == 0) idx = MAX_PROCS; // Индекси от 1 до 32
 
 				if (Procs[idx].used && Procs[idx].state == PS_READY) {
-					last_rr_slot = idx; // Запомняме кой процес заема процесора
 					return idx;
 				}
 			}
@@ -1071,13 +1079,11 @@ public:
 				if (best == 0) {
 					best = i;
 				}
-				else {
-					if (current_policy == PO_FIFO) {
-						if (Procs[i].pid < Procs[best].pid) best = i;
-					}
-					else if (current_policy == PO_SJF) {
-						if (Procs[i].est_time < Procs[best].est_time) best = i;
-					}
+				else if (current_policy == PO_FIFO) {
+					if (Procs[i].pid < Procs[best].pid) best = i;
+				}
+				else if (current_policy == PO_SJF) {
+					if (Procs[i].est_time < Procs[best].est_time) best = i;
 				}
 			}
 		}
@@ -1088,47 +1094,55 @@ public:
 	static void RunSlice() {
 		if (cur_slot == 0) {
 			cur_slot = PickNext();
+			cur_quantum_used = 0;
 			if (cur_slot == 0) return; // Няма готови процеси
+
+			// Обновяваме кръговия показалец само при реално диспечиране
+			if (current_policy == PO_RR) {
+				last_rr_slot = cur_slot;
+			}
 		}
 
 		// Проверка дали процесът все още е валиден
 		if (!Procs[cur_slot].used || (Procs[cur_slot].state != PS_READY && Procs[cur_slot].state != PS_RUNNING)) {
 			cur_slot = 0;
+			cur_quantum_used = 0;
 			return;
 		}
 
 		Procs[cur_slot].state = PS_RUNNING;
 		int n = 0;
+		int slice_limit = 300; // Лимит за отзивчивост на конзолата
 
-		// Определяне на лимита на порцията:
-		// Ако е RR, използваме зададения квант. Иначе ползваме 300, за да не блокираме конзолата.
-		int slice_limit = (current_policy == PO_RR) ? current_quantum : 300;
+		if (current_policy == PO_RR) {
+			int rem = current_quantum - cur_quantum_used;
+			if (rem < slice_limit) slice_limit = rem;
+		}
 
 		while (n < slice_limit && Procs[cur_slot].used && Procs[cur_slot].state == PS_RUNNING) {
 			if (!ExecOne(Procs[cur_slot])) {
-				break; // Процесът приключи, блокира или даде грешка
+				break; // Процесът приключва, блокира или дава грешка
 			}
 			n++;
+			cur_quantum_used++;
 		}
 
 		// Управление на превключването на контекста след края на цикъла
 		if (Procs[cur_slot].used && Procs[cur_slot].state == PS_RUNNING) {
-			if (current_policy == PO_RR) {
-				// ПРЕВКЛЮЧВАНЕ НА КОНТЕКСТА (Preemptive):
-				// Квантът е изтекъл. Процесът се връща в PS_READY и освобождава процесора.
-				Procs[cur_slot].state = PS_READY;
-				cur_slot = 0;
-			}
-			else {
-				// БЕЗ ПРЕВКЛЮЧВАНЕ НА КОНТЕКСТА (Non-preemptive за FIFO и SJF):
-				// Процесът запазва процесора (cur_slot НЕ се нулира), 
-				// но отстъпва временно контрола към главния цикъл на ОС.
-				Procs[cur_slot].state = PS_READY;
+			Procs[cur_slot].state = PS_READY;
+			if (current_policy == PO_RR && cur_quantum_used >= current_quantum) {
+				// При изтичане на кванта превключваме веднага към следващия процес в кръга
+				cur_slot = PickNext();
+				cur_quantum_used = 0;
+				if (cur_slot != 0) {
+					last_rr_slot = cur_slot;
+				}
 			}
 		}
 		else {
 			// Процесът е блокирал, завършил или дал грешка
 			cur_slot = 0;
+			cur_quantum_used = 0;
 		}
 	}
 };
@@ -1375,15 +1389,6 @@ void ProcessCommand(const string& line) {
 
 	else if (cmd == "pause") {
 		Console::paused = true;
-
-		// Ако има процес, който държи процесора в момента, го връщаме в опашката на готовите
-		if (cur_slot != 0) {
-			if (Procs[cur_slot].state == PS_RUNNING) {
-				Procs[cur_slot].state = PS_READY;
-			}
-			cur_slot = 0; // Освобождаваме процесора
-		}
-
 		Console::DrawSeparator(); // Преначертава разделителната линия, за да покаже --[ ПАУЗА ]--
 		Console::SysMsg("Системата е на пауза.");
 	}
@@ -1594,8 +1599,8 @@ int main(int argc, char* argv[]) {
 			}
 		}
 
-		// 3. Ако системата бездейства (няма готови процеси), я приспиваме за пестене на CPU ресурс
-		if (cur_slot == 0 && CPU::PickNext() == 0) {
+		// 3. Ако системата е на пауза или бездейства, приспиваме леко за пестене на CPU ресурс
+		if (Console::paused || (cur_slot == 0 && !CPU::HasReady())) {
 			Sleep(5);
 		}
 	}
