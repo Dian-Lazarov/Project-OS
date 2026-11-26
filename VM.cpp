@@ -88,6 +88,7 @@ struct PCB {
 	vector<int32_t> image; // Временно пази образеца преди заемане на памет
 
 	string out_buf = ""; // Буфер за незавършен ред
+	uint8_t utf8_lead = 0; // Водещ байт при 2-байтова UTF-8 кирилица (0xD0/0xD1)
 };
 
 // Глобална памет (модел на реалната памет)
@@ -795,13 +796,40 @@ public:
 		}
 	}
 
-	// Функция за обработка на грешки по време на изпълнение
-	static void RuntimeError(PCB& pcb, const string& msg, int32_t pc_error) {
-		int32_t offset = pc_error - pcb.base;
+	// Преобразува Unicode код на кирилица (и основни знаци) към Windows-1251
+	static char UnicodeToCP1251(int32_t cp) {
+		if (cp >= 0x0410 && cp <= 0x044F) {
+			return static_cast<char>(0xC0 + (cp - 0x0410)); // А..Я, а..я
+		}
+		if (cp == 0x0401) return static_cast<char>(0xA8); // Ё
+		if (cp == 0x0451) return static_cast<char>(0xB8); // ё
+		if (cp == 0x2013) return static_cast<char>(0x96); // –
+		if (cp == 0x2014) return static_cast<char>(0x97); // —
+		if (cp == 0x2116) return static_cast<char>(0xB9); // №
+		return '?';
+	}
+
+	// Ако има чакащ байт 0xD0/0xD1 без UTF-8 продължение, го записва като CP1251 ('Р' или 'С')
+	static void FlushPendingLead(PCB& pcb) {
+		if (pcb.utf8_lead != 0) {
+			pcb.out_buf += static_cast<char>(pcb.utf8_lead);
+			pcb.utf8_lead = 0;
+		}
+	}
+
+	// Извежда незавършения буфер на процеса в потребителската конзола
+	static void FlushOutBuf(PCB& pcb) {
+		FlushPendingLead(pcb);
 		if (!pcb.out_buf.empty()) {
 			Console::UserLine("[" + to_string(pcb.pid) + "] " + pcb.out_buf);
 			pcb.out_buf = "";
 		}
+	}
+
+	// Функция за обработка на грешки по време на изпълнение
+	static void RuntimeError(PCB& pcb, const string& msg, int32_t pc_error) {
+		int32_t offset = pc_error - pcb.base;
+		FlushOutBuf(pcb);
 		Console::SysMsg("[" + to_string(pcb.pid) + "] Грешка при изпълнение: " + msg + " (Отместване: " + to_string(offset) + ")");
 
 		// Освобождаване на паметта
@@ -999,7 +1027,7 @@ public:
 				Console::UserLine("[" + to_string(pcb.pid) + "] " + pcb.out_buf);
 				pcb.out_buf = "";
 			}
-			Console::UserLine("[" + to_string(pcb.pid) + "] Въведете стойност: ");
+			Console::UserLine("[" + to_string(pcb.pid) + "]");
 			Console::SysMsg("[" + to_string(pcb.pid) + "] блокиран по вход");
 
 			string in_str = Console::ReadLineBlocking();
@@ -1010,7 +1038,7 @@ public:
 				pcb.acc = 0;
 			}
 
-			Console::UserLine("[" + to_string(pcb.pid) + "] вход: " + to_string(pcb.acc));
+			Console::UserLine("[" + to_string(pcb.pid) + "] Вход: " + to_string(pcb.acc));
 			Console::SysMsg("[" + to_string(pcb.pid) + "] деблокиран след вход");
 
 			if (trace_on && (trace_pid == 0 || trace_pid == pcb.pid)) {
@@ -1019,23 +1047,66 @@ public:
 			break;
 		}
 		case 0x51: // OUT (Извежда десетично число)
+			FlushPendingLead(pcb);
 			pcb.out_buf += to_string(pcb.acc);
 			break;
-		case 0x52: // OUTC (Извежда ASCII символ)
-			if (pcb.acc == 10 || pcb.acc == 13) {
-				// Код 10 (или 13) затваря реда и го извежда
+		case 0x52: { // OUTC (Извежда ASCII и кирилица: UTF-8, Windows-1251 или Unicode)
+			int32_t code = pcb.acc;
+
+			// 1. Нови редове (LF / CR)
+			if (code == 10 || code == 13) {
+				FlushPendingLead(pcb);
 				Console::UserLine("[" + to_string(pcb.pid) + "] " + pcb.out_buf);
 				pcb.out_buf = "";
+				break;
 			}
-			else if (pcb.acc >= 32 && pcb.acc < 127) {
-				// Печат на четими ASCII символи
-				pcb.out_buf += static_cast<char>(pcb.acc);
+
+			// 2. Директен Unicode код (напр. 0x0410..0x044F)
+			if (code > 255) {
+				FlushPendingLead(pcb);
+				pcb.out_buf += UnicodeToCP1251(code);
+				break;
+			}
+
+			// 3. Нормализация на 1-байтов код (покрива и signed char -128..-1, и unsigned 0..255)
+			if (code < -128) {
+				FlushPendingLead(pcb);
+				pcb.out_buf += "?";
+				break;
+			}
+			uint8_t b = static_cast<uint8_t>(code & 0xFF);
+
+			// 4. Втори байт от 2-байтова UTF-8 кирилица (0xD0/0xD1 + 0x80..0xBF)
+			if (pcb.utf8_lead != 0) {
+				if (b >= 0x80 && b <= 0xBF) {
+					int32_t cp = ((pcb.utf8_lead & 0x1F) << 6) | (b & 0x3F);
+					pcb.out_buf += UnicodeToCP1251(cp);
+					pcb.utf8_lead = 0;
+					break;
+				}
+				// Не е UTF-8 продължение -> предишният байт е бил CP1251 ('Р' или 'С')
+				FlushPendingLead(pcb);
+			}
+
+			// 5. Възможно начало на 2-байтова UTF-8 кирилица (0xD0 или 0xD1)
+			if (b == 0xD0 || b == 0xD1) {
+				pcb.utf8_lead = b;
+				break;
+			}
+
+			// 6. Печатаеми ASCII символи и Windows-1251 кирилица
+			if ((b >= 32 && b < 127) || b >= 0xC0 ||
+				b == 0xA8 || b == 0xB8 || b == 0xB9 || b == 0x96 || b == 0x97) {
+				pcb.out_buf += static_cast<char>(b);
+			}
+			else if (b == 9) { // Табулация
+				pcb.out_buf += "    ";
 			}
 			else {
-				// За нечетими символи
 				pcb.out_buf += "?";
 			}
 			break;
+		}
 
 		default:
 			// Проверка: Невалиден код на операция
