@@ -1027,7 +1027,6 @@ public:
 				Console::UserLine("[" + to_string(pcb.pid) + "] " + pcb.out_buf);
 				pcb.out_buf = "";
 			}
-			Console::UserLine("[" + to_string(pcb.pid) + "]");
 			Console::SysMsg("[" + to_string(pcb.pid) + "] блокиран по вход");
 
 			string in_str = Console::ReadLineBlocking();
@@ -1038,7 +1037,7 @@ public:
 				pcb.acc = 0;
 			}
 
-			Console::UserLine("[" + to_string(pcb.pid) + "] Вход: " + to_string(pcb.acc));
+			Console::UserLine("[" + to_string(pcb.pid) + "] " + to_string(pcb.acc));
 			Console::SysMsg("[" + to_string(pcb.pid) + "] деблокиран след вход");
 
 			if (trace_on && (trace_pid == 0 || trace_pid == pcb.pid)) {
@@ -1633,7 +1632,7 @@ int main(int argc, char* argv[]) {
 	Console::UserLine("Виртуална машина VM(Linklang) – потребителска конзола");
 	Console::UserLine("Изходът на процесите се появява тук, маркиран с техния идентификатор.");
 	Console::UserLine("");
-	Console::SysMsg("Системата е готова.");
+	Console::SysMsg("Системата е готова. Въведете 'help' за списъка с команди.");
 
 	// Инициализация на паметта
 	MemInit();
