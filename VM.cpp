@@ -743,7 +743,7 @@ public:
 		pcb.state = PS_READY;
 
 		Console::SysMsg("[" + to_string(pcb.pid) + "] " + pcb.module_name + " стартиран, " +
-			to_string(pcb.image_size) + " думи");
+			to_string(pcb.image_size) + " думи, " + "база " + to_string(pcb.base));
 
 		// Освобождаване на временния буфер
 		pcb.image.clear();
@@ -894,7 +894,7 @@ public:
 			// Освобождаване на паметта
 			MemFree(pcb.base, pcb.image_size);
 			pcb.state = PS_DONE;
-			Console::SysMsg("[" + to_string(pcb.pid) + "] завършен, изпълнени " + to_string(pcb.instr_count) + " инструкции.");
+			Console::SysMsg("[" + to_string(pcb.pid) + "] завършен (" + to_string(pcb.instr_count) + " инструкции)");
 			RetryWaiting();
 			return false;
 
