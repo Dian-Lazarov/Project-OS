@@ -66,7 +66,7 @@ struct Xlat {
 };
 
 // ==========================================
-// Системни таблици (Седмица 12)
+// Системни таблици
 // ==========================================
 const int32_t MAX_SHARED = 64; // Максимален брой общи променливи
 const int32_t MAX_SEMS = 64;   // Максимален брой семафори
@@ -85,13 +85,23 @@ struct SemEntry {
 	vector<int> wait_q;
 };
 
-vector<SharedEntry> SharedTab;
-vector<SemEntry> SemTab;
+vector<SharedEntry> SharedTab; // Таблица на общите променливи (shared)
+vector<SemEntry> SemTab; // Таблица на семафорите (sem)
+vector<int> InputQueue; // FIFO опашка на процесите, блокирани по вход (пази индекси на слотове)
 
-// Инициализация на системните таблици
+// Премахва слот от дадена опашка (използва се при kill)
+void RemoveFromQueue(vector<int>& q, int slot) {
+	for (auto it = q.begin(); it != q.end(); ) {
+		if (*it == slot) it = q.erase(it);
+		else ++it;
+	}
+}
+
+// Инициализация на системните таблици и опашки
 void SysMemInit() {
 	SharedTab.clear();
 	SemTab.clear();
+	InputQueue.clear();
 }
 
 // Свързване на обща променлива по име (намира съществуваща или създава нова със стойност 0)
@@ -144,8 +154,9 @@ struct PCB {
 	vector<Xlat> xlat;
 	vector<int32_t> image; // Временно пази образеца преди заемане на памет
 
-	string out_buf = ""; // Буфер за незавършен ред
-	uint8_t utf8_lead = 0; // Водещ байт при 2-байтова UTF-8 кирилица (0xD0/0xD1)
+	string out_buf = "";      // Буфер за незавършен ред
+	uint8_t utf8_lead = 0;    // Водещ байт при 2-байтова UTF-8 кирилица (0xD0/0xD1)
+	int32_t blocked_sem = -1; // Индекс в SemTab при състояние PS_BLOCKED_SEM (-1 иначе)
 };
 
 // Глобална памет (модел на реалната памет)
@@ -1042,11 +1053,57 @@ public:
 				}
 				SharedTab[sys_idx].value = pcb.acc;
 			}
-			// SEMINIT (0x60), WAIT (0x62), SIGNAL (0x63) ще получат логика за синхронизация в Седмица 13
+			else if (op == 0x60) { // SEMINIT: еднократна инициализация на семафор със стойността в ACC
+				if (sys_idx < 0 || sys_idx >= static_cast<int32_t>(SemTab.size())) {
+					RuntimeError(pcb, "Невалиден системен индекс за семафор!", orig_pc);
+					return false;
+				}
+				if (!SemTab[sys_idx].initialized) {
+					if (pcb.acc < 0) {
+						RuntimeError(pcb, "Отрицателна начална стойност на семафор!", orig_pc);
+						return false;
+					}
+					SemTab[sys_idx].value = pcb.acc;
+					SemTab[sys_idx].initialized = true;
+				}
+			}
+			else if (op == 0x62) { // WAIT (P): декрементиране; при стойност < 0 процесът се блокира
+				if (sys_idx < 0 || sys_idx >= static_cast<int32_t>(SemTab.size())) {
+					RuntimeError(pcb, "Невалиден системен индекс за семафор!", orig_pc);
+					return false;
+				}
+				SemTab[sys_idx].value--;
+				if (SemTab[sys_idx].value < 0) {
+					int slot = FindSlotByPid(pcb.pid);
+					pcb.state = PS_BLOCKED_SEM;
+					pcb.blocked_sem = sys_idx;
+					if (slot != 0) {
+						SemTab[sys_idx].wait_q.push_back(slot);
+					}
+					Console::SysMsg("[" + to_string(pcb.pid) + "] блокиран на семафор '" + SemTab[sys_idx].name + "'");
+					return false; // Освобождава процесора веднага
+				}
+			}
+			else if (op == 0x63) { // SIGNAL (V): инкрементиране; при чакащи деблокира първия (FIFO)
+				if (sys_idx < 0 || sys_idx >= static_cast<int32_t>(SemTab.size())) {
+					RuntimeError(pcb, "Невалиден системен индекс за семафор!", orig_pc);
+					return false;
+				}
+				SemTab[sys_idx].value++;
+				if (SemTab[sys_idx].value <= 0 && !SemTab[sys_idx].wait_q.empty()) {
+					int woken = SemTab[sys_idx].wait_q.front();
+					SemTab[sys_idx].wait_q.erase(SemTab[sys_idx].wait_q.begin());
+					if (woken >= 1 && woken <= MAX_PROCS && Procs[woken].used && Procs[woken].state == PS_BLOCKED_SEM) {
+						Procs[woken].state = PS_READY;
+						Procs[woken].blocked_sem = -1;
+						Console::SysMsg("[" + to_string(Procs[woken].pid) + "] деблокиран от семафор '" + SemTab[sys_idx].name + "'");
+					}
+				}
+			}
 			break;
 		}
 
-			// Аритметични операции
+				 // Аритметични операции
 		case 0x20: // ADD
 			if ((addr = getValidAddress(opd)) == -1) return false;
 			pcb.acc += Memory[addr];
@@ -1134,29 +1191,15 @@ public:
 			break;
 
 			// Вход / Изход
-		case 0x50: { // IN
-			// Ако имаме текст в буфера (например подкана "Въведи N: "), го извеждаме
-			if (!pcb.out_buf.empty()) {
-				Console::UserLine("[" + to_string(pcb.pid) + "] " + pcb.out_buf);
-				pcb.out_buf = "";
+		case 0x50: { // IN: блокира процеса по вход и го поставя във входната опашка
+			FlushOutBuf(pcb);
+			int slot = FindSlotByPid(pcb.pid);
+			pcb.state = PS_BLOCKED_IN;
+			if (slot != 0) {
+				InputQueue.push_back(slot);
 			}
-			Console::SysMsg("[" + to_string(pcb.pid) + "] блокиран по вход");
-
-			string in_str = Console::ReadLineBlocking();
-			try {
-				pcb.acc = stoi(in_str);
-			}
-			catch (...) {
-				pcb.acc = 0;
-			}
-
-			Console::UserLine("[" + to_string(pcb.pid) + "] " + to_string(pcb.acc));
-			Console::SysMsg("[" + to_string(pcb.pid) + "] деблокиран след вход");
-
-			if (trace_on && (trace_pid == 0 || trace_pid == pcb.pid)) {
-				Console::UserLine("      -> Прочетена стойност: " + to_string(pcb.acc));
-			}
-			break;
+			Console::SysMsg("[" + to_string(pcb.pid) + "] блокиран по вход (въведете: input <число>)");
+			return false; // Освобождава процесора за останалите готови процеси
 		}
 		case 0x51: // OUT (Извежда десетично число)
 			FlushPendingLead(pcb);
@@ -1441,6 +1484,25 @@ void ProcessCommand(const string& line) {
 		}
 		if (Procs[slot].state != PS_WAIT_MEM && Procs[slot].state != PS_DONE && Procs[slot].state != PS_NEW) {
 			MemFree(Procs[slot].base, Procs[slot].image_size);
+		}
+
+		// Премахване от опашките на блокираните, ако процесът е блокиран
+		if (Procs[slot].state == PS_BLOCKED_SEM && Procs[slot].blocked_sem >= 0 &&
+			Procs[slot].blocked_sem < static_cast<int32_t>(SemTab.size())) {
+			int32_t sidx = Procs[slot].blocked_sem;
+			RemoveFromQueue(SemTab[sidx].wait_q, slot);
+			SemTab[sidx].value++;
+			Procs[slot].blocked_sem = -1;
+		}
+		else if (Procs[slot].state == PS_BLOCKED_IN) {
+			RemoveFromQueue(InputQueue, slot);
+		}
+
+		Procs[slot].state = PS_DONE;
+		Procs[slot].used = false;
+		if (slot == cur_slot) {
+			cur_slot = 0;
+			cur_quantum_used = 0;
 		}
 
 		// Освобождаване на паметта
@@ -1783,6 +1845,152 @@ void ProcessCommand(const string& line) {
 		Console::OvShow();
 	}
 
+	else if (cmd == "input") {
+		int32_t val;
+		if (!(iss >> val)) {
+			Console::SysMsg("Употреба: input <цяло число>");
+			return;
+		}
+
+		// Прескачане на евентуални невалидни записи в началото на опашката
+		while (!InputQueue.empty()) {
+			int s = InputQueue.front();
+			if (s >= 1 && s <= MAX_PROCS && Procs[s].used && Procs[s].state == PS_BLOCKED_IN) {
+				break;
+			}
+			InputQueue.erase(InputQueue.begin());
+		}
+
+		if (InputQueue.empty()) {
+			Console::SysMsg("Няма процес, чакащ за вход.");
+			return;
+		}
+
+		int slot = InputQueue.front();
+		InputQueue.erase(InputQueue.begin());
+
+		Procs[slot].acc = val;
+		Procs[slot].state = PS_READY;
+
+		Console::UserLine("[" + to_string(Procs[slot].pid) + "] вход: " + to_string(val));
+		Console::SysMsg("[" + to_string(Procs[slot].pid) + "] получи вход " + to_string(val) + " (готов)");
+
+		if (trace_on && (trace_pid == 0 || trace_pid == Procs[slot].pid)) {
+			Console::UserLine("      -> Прочетена стойност: " + to_string(val));
+		}
+	}
+
+	else if (cmd == "sem") {
+		Console::OvClear();
+		Console::OvAdd("Семафори (брояч и опашка на блокираните)");
+		Console::OvAdd("");
+
+		if (SemTab.empty()) {
+			Console::OvAdd("  (няма регистрирани семафори)");
+		}
+		else {
+			Console::OvAdd("  #  Име                      Стойност  Иниц.  Опашка (FIFO)");
+			Console::OvAdd(" ----------------------------------------------------------------------");
+			for (size_t i = 0; i < SemTab.size(); ++i) {
+				string qstr;
+				for (int slot : SemTab[i].wait_q) {
+					if (slot >= 1 && slot <= MAX_PROCS && Procs[slot].used) {
+						if (!qstr.empty()) qstr += ", ";
+						qstr += "[" + to_string(Procs[slot].pid) + "] " + Procs[slot].module_name;
+					}
+				}
+				if (qstr.empty()) qstr = "(празна)";
+
+				stringstream ss;
+				ss << right << setw(3) << i << "  "
+					<< left << setw(24) << SemTab[i].name
+					<< right << setw(8) << SemTab[i].value << "  "
+					<< left << setw(5) << (SemTab[i].initialized ? "да" : "не") << "  "
+					<< qstr;
+				Console::OvAdd(ss.str());
+			}
+		}
+
+		Console::OvShow();
+	}
+
+	else if (cmd == "blocked") {
+		Console::OvClear();
+		Console::OvAdd("Блокирани процеси и входна опашка");
+		Console::OvAdd("");
+
+		// 1. Входна опашка (PS_BLOCKED_IN)
+		Console::OvAdd("Чакащи за вход (FIFO опашка):");
+		if (InputQueue.empty()) {
+			Console::OvAdd("  (няма процеси, чакащи за вход)");
+		}
+		else {
+			Console::OvAdd("  #   PID  Модул");
+			Console::OvAdd(" --------------------------------------------");
+			int pos = 1;
+			for (int slot : InputQueue) {
+				if (slot >= 1 && slot <= MAX_PROCS && Procs[slot].used && Procs[slot].state == PS_BLOCKED_IN) {
+					stringstream ss;
+					ss << right << setw(3) << pos++ << "  "
+						<< right << setw(4) << Procs[slot].pid << "  "
+						<< Procs[slot].module_name;
+					Console::OvAdd(ss.str());
+				}
+			}
+		}
+
+		Console::OvAdd("");
+
+		// 2. Блокирани на семафори (PS_BLOCKED_SEM)
+		Console::OvAdd("Блокирани на семафор:");
+		bool any_sem = false;
+		for (int i = 1; i <= MAX_PROCS; ++i) {
+			if (Procs[i].used && Procs[i].state == PS_BLOCKED_SEM) {
+				if (!any_sem) {
+					Console::OvAdd("  PID  Модул                     Семафор");
+					Console::OvAdd(" ---------------------------------------------------------");
+					any_sem = true;
+				}
+				string sname = (Procs[i].blocked_sem >= 0 && Procs[i].blocked_sem < static_cast<int32_t>(SemTab.size()))
+					? SemTab[Procs[i].blocked_sem].name
+					: "?";
+				stringstream ss;
+				ss << right << setw(5) << Procs[i].pid << "  "
+					<< left << setw(24) << Procs[i].module_name << "  "
+					<< sname;
+				Console::OvAdd(ss.str());
+			}
+		}
+		if (!any_sem) {
+			Console::OvAdd("  (няма процеси, блокирани на семафор)");
+		}
+
+		Console::OvAdd("");
+
+		// 3. Чакащи за памет (PS_WAIT_MEM)
+		Console::OvAdd("Чакащи за памет:");
+		bool any_mem = false;
+		for (int i = 1; i <= MAX_PROCS; ++i) {
+			if (Procs[i].used && Procs[i].state == PS_WAIT_MEM) {
+				if (!any_mem) {
+					Console::OvAdd("  PID  Модул                     Размер");
+					Console::OvAdd(" ---------------------------------------------------------");
+					any_mem = true;
+				}
+				stringstream ss;
+				ss << right << setw(5) << Procs[i].pid << "  "
+					<< left << setw(24) << Procs[i].module_name << "  "
+					<< Procs[i].image_size << " думи";
+				Console::OvAdd(ss.str());
+			}
+		}
+		if (!any_mem) {
+			Console::OvAdd("  (няма процеси, чакащи за памет)");
+		}
+
+		Console::OvShow();
+	}
+
 	else if (cmd == "help") {
 		Console::OvClear();
 		Console::OvAdd("Системни команди на конзолата");
@@ -1799,14 +2007,17 @@ void ProcessCommand(const string& line) {
 		addHelp("kill <pid>", "прекратяване на процес");
 		addHelp("proc", "таблица на всички процеси (PCB)");
 		addHelp("ready", "таблица на готовите процеси");
-		addHelp("policy fifo|sjf|rr", "стратегия за диспечиране");
-		addHelp("quantum <n>", "квант време в брой инструкции (за rr)");
-		addHelp("pause", "замразяване на всички процеси");
-		addHelp("resume", "възобновяване на изпълнението");
+		addHelp("blocked", "блокирани процеси и входна опашка");
+		addHelp("sem", "семафори: стойност и опашка на блокираните");
 		addHelp("sysmem", "системни таблици (общи променливи, семафори, xlat)");
 		addHelp("mem", "карта на потребителската памет и фрагментация");
+		addHelp("policy fifo|sjf|rr", "стратегия за диспечиране");
+		addHelp("quantum <n>", "квант време в брой инструкции (за rr)");
 		addHelp("memfit first|best|worst", "стратегия за разпределяне на паметта");
+		addHelp("pause", "замразяване на всички процеси");
+		addHelp("resume", "възобновяване на изпълнението");
 		addHelp("trace on|off|<pid>", "трасиране на инструкциите");
+		addHelp("input <n>", "подаване на стойност за чакащ по вход процес");
 		addHelp("help", "този списък");
 		addHelp("quit", "изход");
 
