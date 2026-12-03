@@ -65,6 +65,63 @@ struct Xlat {
 	int32_t idx; // Индекс в системната таблица
 };
 
+// ==========================================
+// Системни таблици (Седмица 12)
+// ==========================================
+const int32_t MAX_SHARED = 64; // Максимален брой общи променливи
+const int32_t MAX_SEMS = 64;   // Максимален брой семафори
+
+// Запис в системната таблица на общите променливи
+struct SharedEntry {
+	string name;
+	int32_t value = 0;
+};
+
+// Запис в системната таблица на семафорите (опашката ще се използва в Седмица 13)
+struct SemEntry {
+	string name;
+	int32_t value = 0;
+	bool initialized = false;
+	vector<int> wait_q;
+};
+
+vector<SharedEntry> SharedTab;
+vector<SemEntry> SemTab;
+
+// Инициализация на системните таблици
+void SysMemInit() {
+	SharedTab.clear();
+	SemTab.clear();
+}
+
+// Свързване на обща променлива по име (намира съществуваща или създава нова със стойност 0)
+int32_t LinkShared(const string& name) {
+	for (size_t i = 0; i < SharedTab.size(); ++i) {
+		if (SharedTab[i].name == name) {
+			return static_cast<int32_t>(i);
+		}
+	}
+	if (static_cast<int32_t>(SharedTab.size()) >= MAX_SHARED) {
+		return -1; // Таблицата е пълна
+	}
+	SharedTab.push_back({ name, 0 });
+	return static_cast<int32_t>(SharedTab.size() - 1);
+}
+
+// Свързване на семафор по име (намира съществуващ или създава нов)
+int32_t LinkSem(const string& name) {
+	for (size_t i = 0; i < SemTab.size(); ++i) {
+		if (SemTab[i].name == name) {
+			return static_cast<int32_t>(i);
+		}
+	}
+	if (static_cast<int32_t>(SemTab.size()) >= MAX_SEMS) {
+		return -1; // Таблицата е пълна
+	}
+	SemTab.push_back({ name, 0, false, {} });
+	return static_cast<int32_t>(SemTab.size() - 1);
+}
+
 // Блок за управление на процес (PCB)
 struct PCB {
 	bool used = false; // Маркер дали слотът е свободен
@@ -688,12 +745,28 @@ public:
 			}
 		}
 
-		// 4. Четене на таблицата с външни имена
-		pcb.xlat.clear();
+		// 4. Четене и валидация на таблицата с външни имена
+		struct RawExt {
+			ExtKind kind;
+			string name;
+		};
+		vector<RawExt> raw_exts;
+		raw_exts.reserve(ext_count);
+
 		for (int32_t k = 0; k < ext_count; ++k) {
 			int32_t kind, len;
 			if (!readWord(kind) || !readWord(len)) {
 				Console::SysMsg("Грешка: Отрязана таблица с външни имена.");
+				return false;
+			}
+
+			if (kind != 1 && kind != 2) {
+				Console::SysMsg("Грешка: Невалиден вид външно име: " + to_string(kind));
+				return false;
+			}
+
+			if (len <= 0 || len > 64) {
+				Console::SysMsg("Грешка: Невалидна дължина на външно име: " + to_string(len));
 				return false;
 			}
 
@@ -707,8 +780,29 @@ public:
 				ext_name += static_cast<char>(char_word & 0xFF);
 			}
 
-			// Забележка: В Седмица 12 тук ще се прави реална връзка със системните таблици.
-			pcb.xlat.push_back({ (kind == 1) ? EK_SHARED : EK_SEM, 0 });
+			raw_exts.push_back({ (kind == 1) ? EK_SHARED : EK_SEM, ext_name });
+		}
+
+		// 5. Свързване по име със системните таблици и изграждане на вектора xlat
+		pcb.xlat.clear();
+		pcb.xlat.reserve(raw_exts.size());
+		for (const auto& re : raw_exts) {
+			int32_t sys_idx = -1;
+			if (re.kind == EK_SHARED) {
+				sys_idx = LinkShared(re.name);
+				if (sys_idx < 0) {
+					Console::SysMsg("Грешка: Системната таблица за общи променливи е пълна (MAX_SHARED).");
+					return false;
+				}
+			}
+			else {
+				sys_idx = LinkSem(re.name);
+				if (sys_idx < 0) {
+					Console::SysMsg("Грешка: Системната таблица за семафори е пълна (MAX_SEMS).");
+					return false;
+				}
+			}
+			pcb.xlat.push_back({ re.kind, sys_idx });
 		}
 
 		pcb.image_size = image_size;
@@ -908,8 +1002,8 @@ public:
 			Memory[addr] = pcb.acc;
 			break;
 
-			// Контрол на външните имена (LDS, STS, SEMINIT, WAIT, SIGNAL)
-		case 0x13: case 0x14: case 0x60: case 0x62: case 0x63:
+			// Контрол и изпълнение на инструкциите за външни имена (LDS, STS, SEMINIT, WAIT, SIGNAL)
+		case 0x13: case 0x14: case 0x60: case 0x62: case 0x63: {
 			// Проверка: Невалиден индекс на външно име
 			if (opd < 0 || opd >= static_cast<int32_t>(pcb.xlat.size())) {
 				RuntimeError(pcb, "Невалиден индекс на външно име!", orig_pc);
@@ -931,7 +1025,26 @@ public:
 				RuntimeError(pcb, m, orig_pc);
 				return false;
 			}
+
+			int32_t sys_idx = pcb.xlat[opd].idx;
+
+			if (op == 0x13) { // LDS: зареждане на обща променлива в ACC
+				if (sys_idx < 0 || sys_idx >= static_cast<int32_t>(SharedTab.size())) {
+					RuntimeError(pcb, "Невалиден системен индекс за обща променлива!", orig_pc);
+					return false;
+				}
+				pcb.acc = SharedTab[sys_idx].value;
+			}
+			else if (op == 0x14) { // STS: запис на ACC в обща променлива
+				if (sys_idx < 0 || sys_idx >= static_cast<int32_t>(SharedTab.size())) {
+					RuntimeError(pcb, "Невалиден системен индекс за обща променлива!", orig_pc);
+					return false;
+				}
+				SharedTab[sys_idx].value = pcb.acc;
+			}
+			// SEMINIT (0x60), WAIT (0x62), SIGNAL (0x63) ще получат логика за синхронизация в Седмица 13
 			break;
+		}
 
 			// Аритметични операции
 		case 0x20: // ADD
@@ -1585,6 +1698,91 @@ void ProcessCommand(const string& line) {
 		Console::OvShow();
 	}
 
+	else if (cmd == "sysmem") {
+		Console::OvClear();
+		Console::OvAdd("Системни таблици и свързване по име (xlat)");
+		Console::OvAdd("");
+
+		// Помощна ламбда: събира PID-овете на активните процеси, свързани към даден системен запис
+		auto getUsers = [](ExtKind kind, int32_t sys_idx) -> string {
+			string res;
+			for (int i = 1; i <= MAX_PROCS; ++i) {
+				if (!Procs[i].used || Procs[i].state == PS_DONE) continue;
+				for (const auto& x : Procs[i].xlat) {
+					if (x.kind == kind && x.idx == sys_idx) {
+						if (!res.empty()) res += ", ";
+						res += "[" + to_string(Procs[i].pid) + "]";
+						break;
+					}
+				}
+			}
+			return res.empty() ? "-" : res;
+			};
+
+		// 1. Таблица на общите променливи
+		Console::OvAdd("Общи променливи (Shared): " + to_string(SharedTab.size()) + " / " + to_string(MAX_SHARED));
+		if (SharedTab.empty()) {
+			Console::OvAdd("  (няма регистрирани общи променливи)");
+		}
+		else {
+			Console::OvAdd("  #  Име                      Стойност  Активни процеси");
+			Console::OvAdd(" --------------------------------------------------------------");
+			for (size_t i = 0; i < SharedTab.size(); ++i) {
+				stringstream ss;
+				ss << right << setw(3) << i << "  "
+					<< left << setw(24) << SharedTab[i].name
+					<< right << setw(8) << SharedTab[i].value << "  "
+					<< getUsers(EK_SHARED, static_cast<int32_t>(i));
+				Console::OvAdd(ss.str());
+			}
+		}
+
+		Console::OvAdd("");
+
+		// 2. Таблица на семафорите
+		Console::OvAdd("Семафори (Sem): " + to_string(SemTab.size()) + " / " + to_string(MAX_SEMS));
+		if (SemTab.empty()) {
+			Console::OvAdd("  (няма регистрирани семафори)");
+		}
+		else {
+			Console::OvAdd("  #  Име                      Стойност  Иниц.  Опашка  Активни процеси");
+			Console::OvAdd(" ----------------------------------------------------------------------");
+			for (size_t i = 0; i < SemTab.size(); ++i) {
+				stringstream ss;
+				ss << right << setw(3) << i << "  "
+					<< left << setw(24) << SemTab[i].name
+					<< right << setw(8) << SemTab[i].value << "  "
+					<< left << setw(5) << (SemTab[i].initialized ? "да" : "не") << "  "
+					<< right << setw(6) << SemTab[i].wait_q.size() << "  "
+					<< getUsers(EK_SEM, static_cast<int32_t>(i));
+				Console::OvAdd(ss.str());
+			}
+		}
+
+		Console::OvAdd("");
+
+		// 3. Вектори за превод (xlat) на активните процеси
+		Console::OvAdd("Вектори за превод (xlat) на активните процеси:");
+		bool any_xlat = false;
+		for (int i = 1; i <= MAX_PROCS; ++i) {
+			if (Procs[i].used && Procs[i].state != PS_DONE && !Procs[i].xlat.empty()) {
+				any_xlat = true;
+				Console::OvAdd("  [" + to_string(Procs[i].pid) + "] " + Procs[i].module_name + ":");
+				for (size_t k = 0; k < Procs[i].xlat.size(); ++k) {
+					const auto& x = Procs[i].xlat[k];
+					string kind_str = (x.kind == EK_SHARED) ? "SHARED" : "SEM";
+					string name_str = (x.kind == EK_SHARED) ? SharedTab[x.idx].name : SemTab[x.idx].name;
+					Console::OvAdd("      xlat[" + to_string(k) + "] -> " + kind_str + "[" + to_string(x.idx) + "] (" + name_str + ")");
+				}
+			}
+		}
+		if (!any_xlat) {
+			Console::OvAdd("  (няма активни процеси с външни имена)");
+		}
+
+		Console::OvShow();
+	}
+
 	else if (cmd == "help") {
 		Console::OvClear();
 		Console::OvAdd("Системни команди на конзолата");
@@ -1605,6 +1803,7 @@ void ProcessCommand(const string& line) {
 		addHelp("quantum <n>", "квант време в брой инструкции (за rr)");
 		addHelp("pause", "замразяване на всички процеси");
 		addHelp("resume", "възобновяване на изпълнението");
+		addHelp("sysmem", "системни таблици (общи променливи, семафори, xlat)");
 		addHelp("mem", "карта на потребителската памет и фрагментация");
 		addHelp("memfit first|best|worst", "стратегия за разпределяне на паметта");
 		addHelp("trace on|off|<pid>", "трасиране на инструкциите");
@@ -1634,8 +1833,9 @@ int main(int argc, char* argv[]) {
 	Console::UserLine("");
 	Console::SysMsg("Системата е готова. Въведете 'help' за списъка с команди.");
 
-	// Инициализация на паметта
+	// Инициализация на паметите (потребителска и системна)
 	MemInit();
+	SysMemInit();
 
 	// Основен цикъл на ОС
 	while (is_running) {
