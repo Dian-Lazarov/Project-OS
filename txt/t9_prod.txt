@@ -1,0 +1,24 @@
+core {
+    ~~ Задача T9: Производител (записва 1..10 в buf)
+    shared buf;
+    sem empty, full;
+    int i;
+
+    i = 1;
+    while (i <= 10) {
+        wait(empty);
+
+        buf = i;
+
+        xout(#P: #);
+        xout(i);
+        xout(#\n#);
+
+        signal(full);
+        i = i + 1;
+    }
+
+    ~~ Изчаква потребителят да прочете последния елемент, след което оставя empty = 1
+    wait(empty);
+    signal(empty);
+};

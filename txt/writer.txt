@@ -1,0 +1,8 @@
+core {
+    ~~ Тестов модул за свързване по име (dummy на индекс 0, shared_x на индекс 1)
+    shared dummy;
+    shared shared_x;
+
+    dummy = 999;
+    shared_x = 42;
+};

@@ -1,0 +1,28 @@
+core {
+    ~~ Задача T9: Потребител (чете 10 стойности от buf и извежда сумата им)
+    shared buf;
+    sem empty, full;
+    int i, item, sum;
+
+    sum = 0;
+    i = 1;
+
+    while (i <= 10) {
+        wait(full);
+
+        item = buf;
+
+        xout(#C: #);
+        xout(item);
+        xout(#\n#);
+
+        sum = sum + item;
+
+        signal(empty);
+        i = i + 1;
+    }
+
+    xout(#S=#);
+    xout(sum);
+    xout(#\n#);
+};

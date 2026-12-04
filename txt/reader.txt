@@ -1,0 +1,7 @@
+core {
+    ~~ Тестов модул за свързване по име (shared_x на индекс 0)
+    shared shared_x;
+
+    xout(shared_x);
+    xout(#\n#);
+};

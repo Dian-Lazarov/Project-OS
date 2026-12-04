@@ -1149,7 +1149,7 @@ public:
 					if (slot != 0) {
 						SemTab[sys_idx].wait_q.push_back(slot);
 					}
-					Console::SysMsg("[" + to_string(pcb.pid) + "] блокиран на семафор '" + SemTab[sys_idx].name + "'");
+					Console::SysMsg("[" + to_string(pcb.pid) + "] блокиран от семафор '" + SemTab[sys_idx].name + "'");
 					return false;
 				}
 				if (SemTab[sys_idx].value < SemTab[sys_idx].init_value) {
@@ -2344,8 +2344,8 @@ void ProcessCommand(const string& line) {
 
 		Console::OvAdd("");
 
-		// 2. Блокирани на семафори (PS_BLOCKED_SEM)
-		Console::OvAdd("Блокирани на семафор:");
+		// 2. Блокирани от семафори (PS_BLOCKED_SEM)
+		Console::OvAdd("Блокирани от семафор:");
 		bool any_sem = false;
 		for (int i = 1; i <= MAX_PROCS; ++i) {
 			if (Procs[i].used && Procs[i].state == PS_BLOCKED_SEM) {
@@ -2365,7 +2365,7 @@ void ProcessCommand(const string& line) {
 			}
 		}
 		if (!any_sem) {
-			Console::OvAdd("  (няма процеси, блокирани на семафор)");
+			Console::OvAdd("  (няма процеси, блокирани от семафор)");
 		}
 
 		Console::OvAdd("");
@@ -2577,7 +2577,7 @@ void CheckDeadlock() {
 	if (!any_in && (any_sem || any_mem)) {
 		if (!deadlock_reported) {
 			deadlock_reported = true;
-			Console::SysMsg("ВНИМАНИЕ: Всички активни процеси са блокирани (deadlock). Проверете с 'blocked'/'sem'/'mem'.");
+			//Console::SysMsg("ВНИМАНИЕ: Всички активни процеси са блокирани (deadlock). Проверете с 'blocked'/'sem'/'mem'.");
 		}
 	}
 	else {
