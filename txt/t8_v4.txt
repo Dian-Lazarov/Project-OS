@@ -1,0 +1,15 @@
+core {
+    int i;
+    shared counter;
+    sem mutex;
+
+    for (i = 0; i < 50; i = i + 1) {
+        wait(mutex);
+        counter = counter + 1;
+        signal(mutex);
+    }
+
+    xout(#v4 (семафор) край: counter = #);
+    xout(counter);
+    xout(#\n#);
+};

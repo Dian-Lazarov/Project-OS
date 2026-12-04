@@ -1,0 +1,25 @@
+core {
+    int i, id;
+    shared counter, turn;
+
+    xout(#Въведете ID на процеса (0 или 1):\n#);
+    xin(id);
+
+    for (i = 0; i < 50; i = i + 1) {
+        if (id ?= 0) {
+            while (turn @= 0) {}
+            counter = counter + 1;
+            turn = 1;
+        } else {
+            while (turn @= 1) {}
+            counter = counter + 1;
+            turn = 0;
+        }
+    }
+
+    xout(#v2 (строго редуване) край, id = #);
+    xout(id);
+    xout(#, counter = #);
+    xout(counter);
+    xout(#\n#);
+};

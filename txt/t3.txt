@@ -1,0 +1,16 @@
+core {
+    int a, b;
+    xout(#Число 1:#);
+    xin(a);
+    xout(#Число 2:#);
+    xin(b);
+    while (a @= b) {
+        if (a > b) {
+            a = a - b;
+        } else {
+            b = b - a;
+        }
+    }
+    xout(#НОД: #);
+    xout(a);
+};

@@ -1,0 +1,9 @@
+core {
+    shared counter;
+    sem mutex;
+
+    counter = 0;
+    init(mutex, 1);
+
+    xout(#v4: Инициализацията завърши (counter = 0, mutex = 1)\n#);
+};

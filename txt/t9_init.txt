@@ -1,0 +1,10 @@
+core {
+    shared buf;
+    sem empty, full;
+
+    buf = 0;
+    init(empty, 1);
+    init(full, 0);
+
+    xout(#T9 init: buf = 0, empty = 1, full = 0\n#);
+};

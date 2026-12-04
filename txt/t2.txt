@@ -1,0 +1,15 @@
+core {
+    int n, i, a, b, next;
+    xout(#Въведете число (n):#);
+    xin(n);
+    a = 0;
+    b = 1;
+    xout(#Числа на Фибоначи до n:\n#);
+    for (i = 0; i < n; i = i + 1) {
+        xout(a);
+        xout(#\n#);
+        next = a + b;
+        a = b;
+        b = next;
+    }
+};

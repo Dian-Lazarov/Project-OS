@@ -1,0 +1,14 @@
+core {
+    int i, tmp;
+    shared counter;
+
+    for (i = 0; i < 100; i = i + 1) {
+        tmp = counter;
+        tmp = tmp + 1;
+        counter = tmp;
+    }
+
+    xout(#v1 (без синхронизация) край: counter = #);
+    xout(counter);
+    xout(#\n#);
+};

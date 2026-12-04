@@ -1,0 +1,10 @@
+core {
+    sem event;
+    shared v1;
+    
+    v1 = 3;
+    
+    init(event, 7);
+    wait(event);
+    signal(event);
+};

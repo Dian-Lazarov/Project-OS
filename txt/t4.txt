@@ -1,0 +1,18 @@
+core {
+    int n, quotient, digit;
+    xout(#Въведете число за обръщане:#);
+    xin(n);
+
+    if (n ?= 0) {
+        xout(0);
+    } else {
+    xout(#Обърнато число: #);
+        while (n > 0) {
+            quotient = n / 10;
+            digit = n - quotient * 10;
+            xout(digit);
+            n = quotient;
+        }
+    }
+    xout(#\n#);
+};

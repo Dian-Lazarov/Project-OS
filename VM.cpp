@@ -1498,6 +1498,126 @@ void NotifyNextInputWaiter() {
 	}
 }
 
+// ==========================================
+// Външен компилатор (LinklangCompiler.exe)
+// ==========================================
+string compiler_path = "LinklangCompiler.exe";
+
+// Ако изходът на компилатора е в UTF-8, го преобразува към Windows-1251 за конзолата
+string UTF8ToCP1251IfNeeded(const string& s) {
+	bool has_non_ascii = false;
+	for (unsigned char ch : s) {
+		if (ch >= 0x80) { has_non_ascii = true; break; }
+	}
+	if (!has_non_ascii) return s;
+
+	int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+	if (wlen <= 0) return s; // Вече е в Windows-1251
+
+	wstring ws(wlen, L'\0');
+	MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), static_cast<int>(s.size()), &ws[0], wlen);
+
+	int clen = WideCharToMultiByte(1251, 0, ws.c_str(), wlen, nullptr, 0, nullptr, nullptr);
+	if (clen <= 0) return s;
+
+	string out(clen, '\0');
+	WideCharToMultiByte(1251, 0, ws.c_str(), wlen, &out[0], clen, nullptr, nullptr);
+	return out;
+}
+
+// Чете аргумент от потока (поддържа пътища в кавички "...")
+bool ReadArg(istringstream& iss, string& out) {
+	iss >> ws;
+	if (iss.eof()) return false;
+	if (iss.peek() == '"') {
+		iss.get();
+		getline(iss, out, '"');
+		return true;
+	}
+	return static_cast<bool>(iss >> out);
+}
+
+// Стартира външния компилатор без да нарушава конзолата, подава stdin_data и прихваща stdout/stderr
+bool RunExternalCompiler(const string& cmd_line, const string& stdin_data, string& captured_out, DWORD& exit_code) {
+	captured_out.clear();
+	exit_code = 1;
+
+	SECURITY_ATTRIBUTES sa = {};
+	sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+	sa.bInheritHandle = TRUE;
+
+	HANDLE hOutRead = nullptr, hOutWrite = nullptr;
+	if (!CreatePipe(&hOutRead, &hOutWrite, &sa, 0)) {
+		return false;
+	}
+	SetHandleInformation(hOutRead, HANDLE_FLAG_INHERIT, 0);
+
+	HANDLE hInRead = nullptr, hInWrite = nullptr;
+	if (!CreatePipe(&hInRead, &hInWrite, &sa, 0)) {
+		CloseHandle(hOutRead);
+		CloseHandle(hOutWrite);
+		return false;
+	}
+	SetHandleInformation(hInWrite, HANDLE_FLAG_INHERIT, 0);
+
+	STARTUPINFOA si = {};
+	si.cb = sizeof(STARTUPINFOA);
+	si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+	si.hStdOutput = hOutWrite;
+	si.hStdError = hOutWrite;
+	si.hStdInput = hInRead;
+	si.wShowWindow = SW_HIDE;
+
+	PROCESS_INFORMATION pi = {};
+	vector<char> cmd_buf(cmd_line.begin(), cmd_line.end());
+	cmd_buf.push_back('\0');
+
+	BOOL ok = CreateProcessA(
+		nullptr,
+		cmd_buf.data(),
+		nullptr,
+		nullptr,
+		TRUE,
+		CREATE_NO_WINDOW,
+		nullptr,
+		nullptr,
+		&si,
+		&pi
+	);
+
+	// Родителят затваря краищата, използвани от дъщерния процес
+	CloseHandle(hOutWrite);
+	CloseHandle(hInRead);
+
+	if (!ok) {
+		CloseHandle(hOutRead);
+		CloseHandle(hInWrite);
+		return false;
+	}
+
+	// Подаваме автоматично името на файла и команда за изход към stdin на компилатора
+	if (!stdin_data.empty()) {
+		DWORD written = 0;
+		WriteFile(hInWrite, stdin_data.c_str(), static_cast<DWORD>(stdin_data.size()), &written, nullptr);
+	}
+	CloseHandle(hInWrite); // Затварянето подава EOF, за да не може компилаторът да увисне
+
+	char buf[512];
+	DWORD bytes_read = 0;
+	while (ReadFile(hOutRead, buf, sizeof(buf) - 1, &bytes_read, nullptr) && bytes_read > 0) {
+		buf[bytes_read] = '\0';
+		captured_out += buf;
+	}
+
+	WaitForSingleObject(pi.hProcess, INFINITE);
+	GetExitCodeProcess(pi.hProcess, &exit_code);
+
+	CloseHandle(hOutRead);
+	CloseHandle(pi.hProcess);
+	CloseHandle(pi.hThread);
+	return true;
+}
+
 // Процедура, обработваща въведената команда в системния промпт
 void ProcessCommand(const string& line) {
 	if (line.empty()) return;
@@ -2274,6 +2394,126 @@ void ProcessCommand(const string& line) {
 		Console::OvShow();
 	}
 
+	else if (cmd == "compiler") {
+		string rest;
+		getline(iss, rest);
+
+		// Премахване на водещи и крайни интервали
+		size_t first = rest.find_first_not_of(" \t");
+		if (first == string::npos) {
+			Console::SysMsg("Текущ компилатор: " + compiler_path);
+			return;
+		}
+		size_t last = rest.find_last_not_of(" \t");
+		string new_path = rest.substr(first, last - first + 1);
+
+		// Премахване на евентуални външни кавички
+		if (new_path.size() >= 2 && new_path.front() == '"' && new_path.back() == '"') {
+			new_path = new_path.substr(1, new_path.size() - 2);
+		}
+
+		compiler_path = new_path;
+		DWORD attr = GetFileAttributesA(compiler_path.c_str());
+		if (attr == INVALID_FILE_ATTRIBUTES) {
+			Console::SysMsg("Компилатор: " + compiler_path + " (внимание: файлът не е намерен на този път)");
+		}
+		else {
+			Console::SysMsg("Пътят до компилатора е зададен: " + compiler_path);
+		}
+	}
+
+	else if (cmd == "compile") {
+		string src, out_mod;
+		if (!ReadArg(iss, src)) {
+			Console::SysMsg("Употреба: compile <source.txt> [module.vmx]");
+			return;
+		}
+		bool has_out = ReadArg(iss, out_mod);
+
+		// Ако липсва разширение и файлът не съществува, добавяме .txt
+		if (GetFileAttributesA(src.c_str()) == INVALID_FILE_ATTRIBUTES) {
+			size_t slash = src.find_last_of("/\\");
+			size_t dot = src.find_last_of('.');
+			if (dot == string::npos || (slash != string::npos && dot < slash)) {
+				src += ".txt";
+			}
+		}
+
+		if (GetFileAttributesA(src.c_str()) == INVALID_FILE_ATTRIBUTES) {
+			Console::SysMsg("Грешка: Изходният файл '" + src + "' не е намерен.");
+			return;
+		}
+
+		if (has_out && out_mod.find(".vmx") == string::npos) {
+			out_mod += ".vmx";
+		}
+
+		// Изграждане на командния ред: "LinklangCompiler.exe" "<source.txt>" ["<module.vmx>"]
+		string cmd_line = "\"" + compiler_path + "\" \"" + src + "\"";
+		if (has_out) {
+			cmd_line += " \"" + out_mod + "\"";
+		}
+
+		Console::SysMsg("Компилиране: " + src + (has_out ? (" -> " + out_mod) : "") + " ...");
+
+		string comp_out;
+		DWORD exit_code = 0;
+		string stdin_data = src + "\nexit\n";
+		if (!RunExternalCompiler(cmd_line, stdin_data, comp_out, exit_code)) {
+			Console::SysMsg("Грешка: Не може да се стартира '" + compiler_path + "'. Проверете с: compiler <path>");
+			return;
+		}
+
+		// Филтриране на интерактивната подкана и повторния банер при exit
+		string clean_out = UTF8ToCP1251IfNeeded(comp_out);
+		const string prompt_str = "Enter <source.txt> (empty or exit to quit):";
+		const string banner_str = "Linklang Compiler";
+
+		vector<string> lines;
+		istringstream oss(clean_out);
+		string ln;
+		int banner_count = 0;
+		int prompt_count = 0;
+
+		while (getline(oss, ln)) {
+			if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+
+			// При второто завъртане на цикъла (преди exit) спираме да добавяме редове
+			if (ln == banner_str) {
+				banner_count++;
+				if (banner_count >= 2) break;
+			}
+
+			size_t pos = ln.find(prompt_str);
+			if (pos != string::npos) {
+				prompt_count++;
+				if (prompt_count >= 2) break;
+
+				// Изтриваме самата подкана и интервалите след нея, но запазваме остатъка от реда
+				ln.erase(pos, prompt_str.size());
+				while (pos < ln.size() && ln[pos] == ' ') {
+					ln.erase(pos, 1);
+				}
+				if (ln.empty()) continue;
+			}
+
+			lines.push_back(ln);
+		}
+
+		// Премахваме евентуалните празни редове в края
+		while (!lines.empty() && lines.back().find_first_not_of(" \t") == string::npos) {
+			lines.pop_back();
+		}
+
+		if (!lines.empty()) {
+			Console::OvClear();
+			for (const string& out_ln : lines) {
+				Console::OvAdd(out_ln);
+			}
+			Console::OvShow();
+		}
+	}
+
 	else if (cmd == "help") {
 		Console::OvClear();
 		Console::OvAdd("Системни команди на конзолата");
@@ -2287,6 +2527,8 @@ void ProcessCommand(const string& line) {
 			};
 
 		addHelp("run <module> [prio=n] [time=n]", "стартиране на нов процес");
+		addHelp("compile <source.txt> [module.vmx]", "извикване на външния компилатор");
+		addHelp("compiler [path]", "показване или задаване на пътя до компилатора");
 		addHelp("kill <pid>", "прекратяване на процес");
 		addHelp("killall [module]", "прекратяване на всички процеси или по модул");
 		addHelp("proc", "таблица на всички процеси (PCB)");
