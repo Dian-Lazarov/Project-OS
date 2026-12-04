@@ -1657,6 +1657,102 @@ void ProcessCommand(const string& line) {
 		RetryWaiting();
 	}
 
+	else if (cmd == "killall") {
+		string target;
+		iss >> target;
+
+		// Помощна ламбда: нормализира път/име (малки букви, '/' вместо '\' и разширение .vmx)
+		auto normName = [](string s) -> string {
+			for (char& c : s) {
+				if (c == '\\') c = '/';
+				else c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+			}
+			if (!s.empty() && s.find(".vmx") == string::npos) s += ".vmx";
+			return s;
+			};
+
+		string target_norm = normName(target);
+		bool target_has_path = (target_norm.find('/') != string::npos);
+
+		int killed = 0;
+		bool input_front_removed = false;
+
+		for (int slot = 1; slot <= MAX_PROCS; ++slot) {
+			if (!Procs[slot].used || Procs[slot].state == PS_DONE) continue;
+
+			// Филтриране по модул, ако е подаден аргумент
+			if (!target.empty()) {
+				string mod_norm = normName(Procs[slot].module_name);
+				bool match = (mod_norm == target_norm);
+				if (!match && !target_has_path) {
+					size_t pos = mod_norm.find_last_of('/');
+					string base_name = (pos == string::npos) ? mod_norm : mod_norm.substr(pos + 1);
+					match = (base_name == target_norm);
+				}
+				if (!match) continue;
+			}
+
+			// 1. Извеждане на незавършения буфер, предупреждение за държани семафори и чистене на image
+			CPU::FlushOutBuf(Procs[slot]);
+			CPU::WarnIfHoldingSemaphores(Procs[slot].pid, "прекратен с killall");
+			Procs[slot].image.clear();
+
+			// 2. Освобождаване на паметта (ако процесът е заемал блок)
+			if (Procs[slot].state != PS_WAIT_MEM && Procs[slot].state != PS_NEW) {
+				MemFree(Procs[slot].base, Procs[slot].image_size);
+			}
+
+			// 3. Премахване от опашките на блокираните
+			if (Procs[slot].state == PS_BLOCKED_SEM && Procs[slot].blocked_sem >= 0 &&
+				Procs[slot].blocked_sem < static_cast<int32_t>(SemTab.size())) {
+				int32_t sidx = Procs[slot].blocked_sem;
+				RemoveFromQueue(SemTab[sidx].wait_q, slot);
+				if (SemTab[sidx].value < 0) {
+					SemTab[sidx].value++;
+				}
+				Procs[slot].blocked_sem = -1;
+			}
+			else if (Procs[slot].state == PS_BLOCKED_IN) {
+				if (!InputQueue.empty() && InputQueue.front() == slot) {
+					input_front_removed = true;
+				}
+				RemoveFromQueue(InputQueue, slot);
+			}
+
+			// 4. Освобождаване на слота и процесора
+			Procs[slot].state = PS_DONE;
+			Procs[slot].used = false;
+			if (slot == cur_slot) {
+				cur_slot = 0;
+				cur_quantum_used = 0;
+			}
+			killed++;
+		}
+
+		if (killed == 0) {
+			if (target.empty()) {
+				Console::SysMsg("Няма активни процеси за прекратяване.");
+			}
+			else {
+				Console::SysMsg("Няма активни процеси от модул '" + target + "'.");
+			}
+			return;
+		}
+
+		if (target.empty()) {
+			Console::SysMsg("Прекратени са всички активни процеси (" + to_string(killed) + ").");
+		}
+		else {
+			Console::SysMsg("Прекратени са " + to_string(killed) + " процес(а) от модул '" + target + "'.");
+		}
+
+		// Еднократно прехвърляне на входната подкана и събуждане на чакащи за памет процеси
+		if (input_front_removed) {
+			NotifyNextInputWaiter();
+		}
+		RetryWaiting();
+	}
+
 	else if (cmd == "proc" || cmd == "ps") {
 		// Показва всички процеси на цял екран
 		Console::OvClear();
@@ -1915,19 +2011,37 @@ void ProcessCommand(const string& line) {
 		Console::OvAdd("");
 
 		// Помощна ламбда: събира PID-овете на активните процеси, свързани към даден системен запис
-		auto getUsers = [](ExtKind kind, int32_t sys_idx) -> string {
-			string res;
+		auto getUsers = [](ExtKind kind, int32_t sys_idx) -> vector<string> {
+			vector<string> res;
 			for (int i = 1; i <= MAX_PROCS; ++i) {
 				if (!Procs[i].used || Procs[i].state == PS_DONE) continue;
 				for (const auto& x : Procs[i].xlat) {
 					if (x.kind == kind && x.idx == sys_idx) {
-						if (!res.empty()) res += ", ";
-						res += "[" + to_string(Procs[i].pid) + "]";
+						res.push_back("[" + to_string(Procs[i].pid) + "]");
 						break;
 					}
 				}
 			}
-			return res.empty() ? "-" : res;
+			return res;
+			};
+
+		// Помощна ламбда: извежда реда с по максимум 6 активни процеса на ред
+		auto addRowWithUsers = [](const string& prefix, const vector<string>& users) {
+			if (users.empty()) {
+				Console::OvAdd(prefix + "-");
+				return;
+			}
+			string pad(prefix.size(), ' ');
+			const size_t PER_LINE = 6;
+			for (size_t start = 0; start < users.size(); start += PER_LINE) {
+				string line;
+				size_t end = (start + PER_LINE < users.size()) ? (start + PER_LINE) : users.size();
+				for (size_t k = start; k < end; ++k) {
+					if (k > start) line += ", ";
+					line += users[k];
+				}
+				Console::OvAdd((start == 0 ? prefix : pad) + line);
+			}
 			};
 
 		// 1. Таблица на общите променливи
@@ -1942,9 +2056,8 @@ void ProcessCommand(const string& line) {
 				stringstream ss;
 				ss << right << setw(3) << i << "  "
 					<< left << setw(24) << SharedTab[i].name
-					<< right << setw(8) << SharedTab[i].value << "  "
-					<< getUsers(EK_SHARED, static_cast<int32_t>(i));
-				Console::OvAdd(ss.str());
+					<< right << setw(8) << SharedTab[i].value << "  ";
+				addRowWithUsers(ss.str(), getUsers(EK_SHARED, static_cast<int32_t>(i)));
 			}
 		}
 
@@ -1964,9 +2077,8 @@ void ProcessCommand(const string& line) {
 					<< left << setw(24) << SemTab[i].name
 					<< right << setw(8) << SemTab[i].value << "  "
 					<< left << setw(5) << (SemTab[i].initialized ? "да" : "не") << "  "
-					<< right << setw(6) << SemTab[i].wait_q.size() << "  "
-					<< getUsers(EK_SEM, static_cast<int32_t>(i));
-				Console::OvAdd(ss.str());
+					<< right << setw(6) << SemTab[i].wait_q.size() << "  ";
+				addRowWithUsers(ss.str(), getUsers(EK_SEM, static_cast<int32_t>(i)));
 			}
 		}
 
@@ -2055,22 +2167,30 @@ void ProcessCommand(const string& line) {
 				}
 				if (hstr.empty()) hstr = "-";
 
-				string qstr;
+				vector<string> q_items;
 				for (int slot : SemTab[i].wait_q) {
 					if (slot >= 1 && slot <= MAX_PROCS && Procs[slot].used) {
-						if (!qstr.empty()) qstr += ", ";
-						qstr += "[" + to_string(Procs[slot].pid) + "] " + Procs[slot].module_name;
+						q_items.push_back("[" + to_string(Procs[slot].pid) + "] " + Procs[slot].module_name);
 					}
 				}
-				if (qstr.empty()) qstr = "(празна)";
 
 				stringstream ss;
 				ss << right << setw(3) << i << "  "
 					<< left << setw(18) << SemTab[i].name << "  "
 					<< right << setw(8) << SemTab[i].value << "  "
-					<< left << setw(21) << hstr << "  "
-					<< qstr;
-				Console::OvAdd(ss.str());
+					<< left << setw(21) << hstr << "  ";
+				string prefix = ss.str();
+
+				if (q_items.empty()) {
+					Console::OvAdd(prefix + "(празна)");
+				}
+				else {
+					Console::OvAdd(prefix + q_items[0]);
+					string pad(prefix.size(), ' ');
+					for (size_t k = 1; k < q_items.size(); ++k) {
+						Console::OvAdd(pad + q_items[k]);
+					}
+				}
 			}
 		}
 
@@ -2168,6 +2288,7 @@ void ProcessCommand(const string& line) {
 
 		addHelp("run <module> [prio=n] [time=n]", "стартиране на нов процес");
 		addHelp("kill <pid>", "прекратяване на процес");
+		addHelp("killall [module]", "прекратяване на всички процеси или по модул");
 		addHelp("proc", "таблица на всички процеси (PCB)");
 		addHelp("ready", "таблица на готовите процеси");
 		addHelp("blocked", "блокирани процеси и входна опашка");
